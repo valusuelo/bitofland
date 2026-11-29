@@ -7,7 +7,7 @@ const state = {
   mode: 'buyer', tab: 'explore', selected: new Set(), owned: [],
   plots: {}, blocks: {}, blockColors: {}, paletteName: 'meadow', biome: 'meadow', blockType: 'grass',
   camera: null, controls: null, cameraMode: 'iso', isoDirection: 'NE', cameraTransition: null, renderer: null, scene: null, raycaster: new THREE.Raycaster(),
-  pointer: new THREE.Vector2(), groundMeshes: [], voxelMeshes: [], previewUrl: '', grassTiles: null, grassBaseColors: [], lastGrassUpdate: 0
+  pointer: new THREE.Vector2(), groundMeshes: [], voxelMeshes: [], previewUrl: '', grassMesh: null, grassBaseColors: null, grassNoise: null, lastGrassUpdate: 0
 };
 const SIZE = 6, PLOT = 10, ROAD = 5, STEP = PLOT + ROAD;
 const BLOCKS = {
@@ -24,6 +24,17 @@ const PALETTES = {
   monochrome: { label: 'Soft', colors: { grass:'#9fc7a1', soil:'#a58b78', stone:'#aeb2b0', sand:'#ded0a8', wood:'#8b7664', white:'#e8e8e2', dark:'#555956', leaf:'#789c79' } }
 };
 const BIOMES = { meadow: 0x8ee35b, autumn: 0xb88b60, snow: 0xd9dedc, desert: 0xcdb77f };
+// Smooth, continuous ground tone instead of a per-cell random palette: a cheap layered-sine
+// "value noise" that varies gradually across the field, so neighboring ground vertices blend
+// into one another rather than reading as a grid of separate painted tiles.
+const GRASS_LOW = new THREE.Color(0x5a9a46);
+const GRASS_HIGH = new THREE.Color(0xa6dc7e);
+function groundNoise(x, z) {
+  const n = Math.sin(x * 0.045 + 3.1) * Math.cos(z * 0.052 - 1.7)
+    + Math.sin(x * 0.019 - z * 0.026 + 2.2) * 0.6
+    + Math.sin((x + z) * 0.012 + 0.4) * 0.4;
+  return Math.max(-1, Math.min(1, n / 1.7));
+}
 const key = (x,z) => x + ',' + z;
 const plotId = (x,z) => String.fromCharCode(65 + z) + (x + 1);
 const readStore = () => { try { return JSON.parse(localStorage.getItem('bitofland-demo') || '{}'); } catch { return {}; } };
@@ -73,8 +84,8 @@ app.innerHTML = `
 `;
 
 const canvasHost = document.querySelector('#world-canvas');
-const SKY_COLOR = 0x83cfff;
-const scene = new THREE.Scene(); scene.background = new THREE.Color(SKY_COLOR); scene.fog = new THREE.Fog(SKY_COLOR, 150, 300); state.scene = scene;
+const SKY_COLOR = 0x9fdcff;
+const scene = new THREE.Scene(); scene.background = new THREE.Color(SKY_COLOR); scene.fog = new THREE.Fog(SKY_COLOR, 320, 950); state.scene = scene;
 const CENTER = new THREE.Vector3(42.5, 0, 42.5);
 const perspectiveCamera = new THREE.PerspectiveCamera(38, 1, 0.1, 1200);
 perspectiveCamera.position.set(160, 150, 180);
@@ -171,6 +182,12 @@ const ISO_VIEWS = {
   TOP: new THREE.Vector3(0, 1, 0)
 };
 const ISO_AZIMUTHS = { NE: Math.PI / 4, SE: 3 * Math.PI / 4, SW: 5 * Math.PI / 4, NW: 7 * Math.PI / 4 };
+// True isometric elevation (camera looking along the (1,1,1) direction): arcsin(1/sqrt(3)) ≈ 35.264°.
+// The previous 2:1 "dimetric" angle (~26.57°) is the classic pixel-art trick, but on real 3D cubes
+// it foreshortens the top face unevenly against the two side faces, so cubes read as slightly
+// squashed boxes instead of true cubes. The true-isometric angle keeps all three visible faces
+// as equal rhombi.
+const ISO_ELEVATION = Math.asin(1 / Math.sqrt(3));
 function setIsoDirection(direction, animate = true) {
   if (!ISO_VIEWS[direction]) return;
   if (state.cameraMode !== 'iso') setCameraMode('iso');
@@ -194,8 +211,8 @@ function setIsoDirection(direction, animate = true) {
 
   const destinationAngle = ISO_AZIMUTHS[direction];
   const destinationRadius = 235;
-  const horizontalRadius = destinationRadius * Math.sqrt(2 / 2.5);
-  const verticalOffset = destinationRadius * (0.7071 / Math.sqrt(2.5));
+  const horizontalRadius = destinationRadius * Math.cos(ISO_ELEVATION);
+  const verticalOffset = destinationRadius * Math.sin(ISO_ELEVATION);
 
   if (animate && previousDirection !== 'TOP') {
     const offset = camera.position.clone().sub(target);
@@ -233,19 +250,27 @@ function setIsoDirection(direction, animate = true) {
 scene.add(new THREE.HemisphereLight(0xffffff, 0x85877f, 2.0));
 const sun = new THREE.DirectionalLight(0xffffff, 2.2); sun.position.set(45,90,35); sun.castShadow=true; sun.shadow.mapSize.set(2048,2048); scene.add(sun);
 // A single floating island slab; no external floor or grid.
+// The buildable grid (plots + shared grass strips) stays exactly SIZE*STEP-ROAD wide — only the
+// decorative island underneath it grows, as a soil rim around the buyable area.
+const GRID_SPAN = SIZE * STEP - ROAD;
+const ISLAND_PAD = 18;
+const ISLAND_SPAN = GRID_SPAN + ISLAND_PAD * 2;
 const islandBase = new THREE.Mesh(
-  new THREE.BoxGeometry(SIZE * STEP - ROAD, 1, SIZE * STEP - ROAD),
-  new THREE.MeshStandardMaterial({ color: 0x9b6845, roughness: 1 })
+  new THREE.BoxGeometry(ISLAND_SPAN, 1.1, ISLAND_SPAN),
+  new THREE.MeshStandardMaterial({ color: 0x8a6a4a, roughness: 1 })
 );
-islandBase.position.set(42.5, -0.5, 42.5);
+islandBase.position.set(42.5, -0.55, 42.5);
 islandBase.receiveShadow = true;
 islandBase.castShadow = true;
 scene.add(islandBase);
-// Narrower earth-and-rock layers give the terrain a tapered floating-island silhouette.
+// Deeper, tapered earth-and-rock terraces give the floating island a clear sense of levels and
+// depth as it narrows toward the bottom, moving from warm soil to cool stone to shadowed rock.
 const islandLayers = [
-  { w: 76, h: 1.35, d: 76, y: -1.55, color: 0x86583e },
-  { w: 62, h: 1.55, d: 62, y: -2.95, color: 0x6f6256 },
-  { w: 43, h: 1.25, d: 43, y: -4.25, color: 0x5b5b57 }
+  { w: ISLAND_SPAN - 8, h: 1.3, d: ISLAND_SPAN - 8, y: -1.75, color: 0x7a5c42 },
+  { w: ISLAND_SPAN - 30, h: 1.35, d: ISLAND_SPAN - 30, y: -3.15, color: 0x6c5a4a },
+  { w: ISLAND_SPAN - 54, h: 1.3, d: ISLAND_SPAN - 54, y: -4.55, color: 0x5d5650 },
+  { w: ISLAND_SPAN - 80, h: 1.2, d: ISLAND_SPAN - 80, y: -5.9, color: 0x4b4944 },
+  { w: Math.max(18, ISLAND_SPAN - 108), h: 1.1, d: Math.max(18, ISLAND_SPAN - 108), y: -7.2, color: 0x38373a }
 ];
 for (const layer of islandLayers) {
   const rock = new THREE.Mesh(
@@ -257,42 +282,74 @@ for (const layer of islandLayers) {
   rock.receiveShadow = true;
   scene.add(rock);
 }
+// A scattering of loose boulders along the taper reinforces the terraced, hand-built look without
+// extra draw calls (one instanced mesh). Positions are seeded so the layout is stable across reloads.
+function seededRandom(seed) {
+  let t = seed >>> 0;
+  return function () {
+    t += 0x6d2b79f5;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rockRandom = seededRandom(1337);
+const boulderCount = 52;
+const boulders = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(1, 1, 1),
+  new THREE.MeshStandardMaterial({ color: 0x6e6356, roughness: 1 }),
+  boulderCount
+);
+const boulderDummy = new THREE.Object3D();
+for (let i = 0; i < boulderCount; i++) {
+  const angle = rockRandom() * Math.PI * 2;
+  const radius = ISLAND_SPAN / 2 - 6 + rockRandom() * 14;
+  const depth = -1.4 - rockRandom() * 6.4;
+  const scale = 1.3 + rockRandom() * 2.4;
+  boulderDummy.position.set(42.5 + Math.cos(angle) * radius, depth, 42.5 + Math.sin(angle) * radius);
+  boulderDummy.scale.set(scale, scale * (0.55 + rockRandom() * 0.6), scale);
+  boulderDummy.rotation.y = rockRandom() * Math.PI;
+  boulderDummy.updateMatrix();
+  boulders.setMatrixAt(i, boulderDummy.matrix);
+}
+boulders.instanceMatrix.needsUpdate = true;
+boulders.castShadow = true;
+boulders.receiveShadow = true;
+scene.add(boulders);
 const plotGroup = new THREE.Group(); scene.add(plotGroup); const buildGroup = new THREE.Group(); scene.add(buildGroup);
 const plotMeshes = [];
 function makeWorld() {
   while(plotGroup.children.length) plotGroup.remove(plotGroup.children[0]);
   while(buildGroup.children.length) buildGroup.remove(buildGroup.children[0]);
-  plotMeshes.length=0; state.groundMeshes=[]; state.voxelMeshes=[]; state.grassTiles=null; state.grassBaseColors=[];
-  // One small grass cube per surface cell. The fixed palette creates a natural,
-  // tile-by-tile pattern without textures or gradients.
-  const grassTones = [0x76d64b, 0x83df52, 0x91e45c, 0x6fca43, 0x9be866];
-  const tileGeo = new THREE.BoxGeometry(0.99, 0.08, 0.99);
-  const tileMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 });
-  const tileCount = (SIZE * STEP - ROAD) ** 2;
-  const grassTiles = new THREE.InstancedMesh(tileGeo, tileMat, tileCount);
-  state.grassTiles = grassTiles;
-  const grassBaseColors = [];
-  const dummy = new THREE.Object3D();
-  let index = 0;
-  for (let z = 0; z < SIZE * STEP - ROAD; z++) {
-    for (let x = 0; x < SIZE * STEP - ROAD; x++) {
-      dummy.position.set(x + 0.5, 0.04, z + 0.5);
-      dummy.updateMatrix();
-      grassTiles.setMatrixAt(index, dummy.matrix);
-      // Deterministic variation: each grass cube has one flat, fixed green.
-      const seed = (x * 73856093) ^ (z * 19349663);
-      const tone = grassTones[Math.abs(seed) % grassTones.length];
-      const tileColor = new THREE.Color(tone);
-      grassBaseColors.push(tileColor.clone());
-      grassTiles.setColorAt(index, tileColor);
-      index++;
-    }
+  plotMeshes.length=0; state.groundMeshes=[]; state.voxelMeshes=[]; state.grassMesh=null; state.grassBaseColors=null; state.grassNoise=null;
+  // A single continuous ground plane instead of one cube per cell: vertex colors blend smoothly
+  // from one point to the next, so the grass reads as one connected field (fences and plot
+  // outlines mark the boundaries) rather than a visible grid of separate blocks.
+  const groundSpan = SIZE * STEP - ROAD;
+  const groundSegments = Math.min(96, groundSpan);
+  const groundGeo = new THREE.PlaneGeometry(groundSpan, groundSpan, groundSegments, groundSegments);
+  const posAttr = groundGeo.attributes.position;
+  const vertexCount = posAttr.count;
+  const baseColors = new Float32Array(vertexCount * 3);
+  const noiseValues = new Float32Array(vertexCount);
+  const tmpColor = new THREE.Color();
+  for (let i = 0; i < vertexCount; i++) {
+    const worldX = posAttr.getX(i) + groundSpan / 2;
+    const worldZ = posAttr.getY(i) + groundSpan / 2;
+    const n = groundNoise(worldX, worldZ);
+    noiseValues[i] = n;
+    tmpColor.copy(GRASS_LOW).lerp(GRASS_HIGH, (n + 1) / 2);
+    baseColors[i * 3] = tmpColor.r; baseColors[i * 3 + 1] = tmpColor.g; baseColors[i * 3 + 2] = tmpColor.b;
   }
-  grassTiles.instanceMatrix.needsUpdate = true;
-  if (grassTiles.instanceColor) grassTiles.instanceColor.needsUpdate = true;
-  state.grassBaseColors = grassBaseColors;
-  grassTiles.receiveShadow = true;
-  plotGroup.add(grassTiles);
+  groundGeo.setAttribute('color', new THREE.BufferAttribute(baseColors.slice(), 3));
+  groundGeo.rotateX(-Math.PI / 2);
+  const groundMesh = new THREE.Mesh(groundGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }));
+  groundMesh.position.set(groundSpan / 2, 0.03, groundSpan / 2);
+  groundMesh.receiveShadow = true;
+  state.grassMesh = groundMesh;
+  state.grassBaseColors = baseColors;
+  state.grassNoise = noiseValues;
+  plotGroup.add(groundMesh);
 
   // Only the 10x10 plot hit areas are selectable. The 5-wide grass strips
   // between them remain visible but have no hit area, so they cannot be bought
@@ -412,16 +469,18 @@ function animate(now = 0){
   } else {
     controls.update();
   }
-  // Slowly breathe the individual grass tiles through tiny brightness changes.
-  // Each tile keeps its own green tone; the movement is subtle rather than noisy.
-  if (state.grassTiles && now - state.lastGrassUpdate > 180) {
+  // Slowly breathe the ground's brightness through a gentle traveling shimmer. Because the
+  // underlying noise is continuous, neighboring vertices move almost in lock-step, so the
+  // whole field reads as one living surface rather than tiles flickering independently.
+  if (state.grassMesh && now - state.lastGrassUpdate > 180) {
     const t = now * 0.00042;
-    for (let i = 0; i < state.grassBaseColors.length; i++) {
-      const wave = Math.sin(t + i * 0.071) * 0.035;
-      const color = state.grassBaseColors[i].clone().multiplyScalar(1 + wave);
-      state.grassTiles.setColorAt(i, color);
+    const colorAttr = state.grassMesh.geometry.attributes.color;
+    const base = state.grassBaseColors, noise = state.grassNoise;
+    for (let i = 0; i < noise.length; i++) {
+      const wave = 1 + Math.sin(t + noise[i] * 3.2) * 0.035;
+      colorAttr.setXYZ(i, base[i * 3] * wave, base[i * 3 + 1] * wave, base[i * 3 + 2] * wave);
     }
-    if (state.grassTiles.instanceColor) state.grassTiles.instanceColor.needsUpdate = true;
+    colorAttr.needsUpdate = true;
     state.lastGrassUpdate = now;
   }
   renderer.render(scene,camera);
